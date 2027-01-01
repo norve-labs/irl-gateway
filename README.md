@@ -2,13 +2,15 @@
 
 <!-- mcp-name: io.github.norve-labs/irl-gateway -->
 
-**Give your AI agent a trading account it can't misuse, and a record of every decision it can't rewrite.**
+**Check your AI agent's orders against its mandate before they're sent, and keep a tamper-evident record of each decision.**
 
 IRL Gateway is an [MCP](https://modelcontextprotocol.io) server that sits between an AI agent (Claude, ChatGPT, or your own) and an exchange account. Every order the agent places goes through the [IRL Engine](https://norve.dev):
 
 1. **Policy before execution.** IRL checks the order against the agent's mandate (active status, notional cap, allowed assets and venues) before anything reaches the exchange. Out of mandate means no order.
 2. **The rationale is sealed.** The agent must say why it is trading. The gateway hashes that rationale together with the trade inputs and seals the hash into IRL's tamper-evident trace, anchored daily to Bitcoin. The plaintext stays in your local journal.
 3. **Intent is reconciled with the fill.** After the exchange fills the order, IRL compares what was authorized with what executed and records `MATCHED` or `DIVERGENT`.
+
+**What it does not stop:** orders that never go through the gateway. An agent that can read your exchange keys, or run code on the machine that holds them, can trade without IRL. For real money, keep the gateway and its keys where the agent can't reach them.
 
 When something goes wrong, you can prove what the agent was allowed to do, what it said it was doing, and what actually happened.
 
@@ -59,6 +61,8 @@ Paste one of them, then ask the agent to call `get_policy` and make its first pa
 The server reads the token from `agent.json`, so neither config contains it. In the `mcpServers` block, `command` is the **absolute path** of `uvx` on your machine: desktop apps such as Claude Desktop on macOS don't inherit your shell's `PATH`, and a bare `"uvx"` fails there with `spawn uvx ENOENT`. `init` only takes `uvx` from absolute `PATH` entries other than the current directory, so a `uvx` dropped into the folder you run it from never ends up in your config. If it can't find one, it prints `"uvx"` with a warning; replace it with the output of `which uvx` (macOS/Linux) or `where uvx` (Windows).
 
 `agent.json` holds your token. On macOS and Linux, `init` creates it with mode `600` (only you can read it). On Windows its access comes from the folder's permissions: inside your user profile (the default) other users can't read it, but with `--home` or `IRL_GATEWAY_HOME` pointing outside the profile it may be readable by others, so keep it in a private folder.
+
+`init` also locks the token, so the agent using it can't register another agent with a looser mandate. If it can't confirm the lock, `init` prints a warning; run it again to retry.
 
 Running `init` again doesn't sign up again: it finds the existing `agent.json` and prints the config. Use `--force` to register a new agent. The previous file is kept as `agent.json.<timestamp>.bak`, and **it still holds the old token**: delete it, or revoke that token, once you no longer need it.
 

@@ -2,18 +2,18 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.norve-labs/irl-gateway",
   "title": "IRL Gateway",
-  "description": "An AI agent's trading mandate it can't break: checked before every order, reasoning sealed in IRL.",
+  "description": "Checks an AI agent's orders against its mandate before they're sent; reasoning sealed in IRL.",
   "repository": {
     "url": "https://github.com/norve-labs/irl-gateway",
     "source": "github"
   },
   "websiteUrl": "https://norve.dev",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "irl-gateway",
-      "version": "0.3.3",
+      "version": "0.3.4",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
