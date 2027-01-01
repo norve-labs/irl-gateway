@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
 import stat
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -16,16 +18,22 @@ from irl_gateway.init import InitError, run_init
 
 
 class FakeServer:
-    def __init__(self, signup=(201, None), register=(201, None)):
+    def __init__(self, signup=(201, None), register=(201, None), lock=(200, None)):
         self.calls: list[tuple[str, dict, str | None]] = []
         self._signup = signup
         self._register = register
+        self._lock = lock
 
     def __call__(self, url, body, token):
         self.calls.append((url, body, token))
         if url.endswith("/irl/signup"):
             status, payload = self._signup
             return status, payload or {"token": "tok-123", "token_id": "abc", "tier": "paper"}
+        if url.endswith("/irl/token/lock-agents"):
+            if isinstance(self._lock, Exception):
+                raise self._lock
+            status, payload = self._lock
+            return status, payload or {"agents_locked": True}
         status, payload = self._register
         return status, payload or {"agent_id": "agent-1", "status": "Active"}
 
@@ -50,13 +58,16 @@ def test_init_signs_up_registers_and_prints_config(tmp_path):
     )
 
     assert rc == 0
-    (signup_url, signup_body, signup_token), (reg_url, reg_body, reg_token) = server.calls
+    (signup_url, signup_body, signup_token), (reg_url, reg_body, reg_token), lock_call = (
+        server.calls
+    )
     assert signup_url == "https://irl.test/irl/signup" and signup_token is None
     assert signup_body == {"client_name": "bot", "contact": "me@x.io"}
     assert reg_url == "https://irl.test/irl/agents" and reg_token == "tok-123"
     assert reg_body["allowed_venues"] == ["paper-binance"]
     assert reg_body["allowed_assets"] == ["BTC/USDT", "ETH/USDT"]
     assert len(reg_body["model_hash_hex"]) == 64
+    assert lock_call == ("https://irl.test/irl/token/lock-agents", {}, "tok-123")
 
     saved = json.loads((tmp_path / "agent.json").read_text())
     assert saved["env"]["IRL_API_TOKEN"] == "tok-123"
@@ -66,6 +77,86 @@ def test_init_signs_up_registers_and_prints_config(tmp_path):
     assert "claude mcp add irl-gateway" in text
     assert saved["env"]["IRL_BASE_URL"] == "https://irl.test"
     assert "tok-123" not in text  # the server reads the token from agent.json
+
+
+@pytest.mark.parametrize(
+    "lock",
+    [
+        (404, {"error": "not found"}),
+        (500, {"message": "db down"}),
+        (200, {"ok": False}),  # a proxy or another server: not a lock
+        InitError("could not reach https://irl.test"),
+    ],
+)
+def test_init_keeps_the_credentials_and_warns_when_the_lock_is_not_confirmed(tmp_path, lock):
+    lines: list[str] = []
+
+    rc = run_init(["--home", str(tmp_path)], post=FakeServer(lock=lock), out=lines.append)
+
+    text = "\n".join(lines)
+    assert rc == 0
+    assert json.loads((tmp_path / "agent.json").read_text())["env"]["IRL_API_TOKEN"] == "tok-123"
+    assert "could not confirm that the token is locked" in text and "Token locked" not in text
+    assert "mcpServers" in text
+    assert "tok-123" not in text
+
+
+def test_running_init_again_retries_the_lock(tmp_path):
+    first = FakeServer(register=(201, {"agent_id": AGENT_UUID}), lock=(404, {"error": "x"}))
+    run_init(["--home", str(tmp_path)], post=first, out=lambda _: None)
+    again = FakeServer()
+    lines: list[str] = []
+
+    rc = run_init(["--home", str(tmp_path)], post=again, out=lines.append)
+
+    assert rc == 0
+    assert [(url, token) for url, _, token in again.calls] == [
+        ("https://norve.dev/irl/token/lock-agents", "tok-123")
+    ]
+    assert "Token locked" in "\n".join(lines)
+
+
+def test_a_malformed_saved_token_is_reported_without_printing_it(tmp_path, capsys):
+    run_init(["--home", str(tmp_path)], post=_uuid_server(), out=lambda _: None)
+    saved = tmp_path / "agent.json"
+    config = json.loads(saved.read_text())
+    config["env"] |= {"IRL_API_TOKEN": "FAKE\nTOKEN", "IRL_BASE_URL": "http://127.0.0.1:9"}
+    saved.write_text(json.dumps(config))
+
+    rc = init_module.main(["--home", str(tmp_path)])  # the real post_json
+
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "invalid server URL or token" in captured.out
+    assert "FAKE" not in captured.out + captured.err
+
+
+class _Response(io.BytesIO):
+    status = 200
+
+
+class _CutShort(_Response):
+    def read(self, *_):
+        raise http.client.IncompleteRead(b"{")
+
+
+@pytest.mark.parametrize(
+    "response", [_Response(b"<html>"), _Response(b"[1]"), _Response(b"null"), _CutShort()]
+)
+def test_post_json_reports_an_unusable_answer_as_an_init_error(monkeypatch, response):
+    monkeypatch.setattr(init_module.urllib.request, "urlopen", lambda *_, **__: response)
+    with pytest.raises(InitError) as caught:
+        init_module.post_json("https://irl.test/x", {}, "tok-123")
+    assert "tok-123" not in str(caught.value)
+
+
+@pytest.mark.parametrize("raw", [b"<html>", b"[1]", b""])
+def test_post_json_keeps_the_status_of_an_error_without_a_json_object(monkeypatch, raw):
+    def fail(*_, **__):
+        raise urllib.error.HTTPError("https://irl.test/x", 502, "bad", {}, io.BytesIO(raw))
+
+    monkeypatch.setattr(init_module.urllib.request, "urlopen", fail)
+    assert init_module.post_json("https://irl.test/x", {}, None) == (502, {})
 
 
 def test_init_explains_a_server_without_signup(tmp_path):
@@ -170,7 +261,9 @@ def test_init_is_idempotent_when_agent_json_is_valid(tmp_path):
     rc = run_init(["--home", str(tmp_path)], post=again, out=lines.append)
 
     assert rc == 0
-    assert again.calls == []  # no second signup
+    assert [url for url, _, _ in again.calls] == [
+        "https://norve.dev/irl/token/lock-agents"
+    ]  # no second signup or agent: it only makes sure the token is locked
     assert (tmp_path / "agent.json").read_text() == before
     text = "\n".join(lines)
     assert AGENT_UUID in text and "--force" in text and "mcpServers" in text
@@ -191,7 +284,7 @@ def test_force_creates_a_new_agent_and_keeps_every_previous_token(tmp_path):
     run_init(["--home", str(tmp_path), "--force"], post=_uuid_server(), out=lambda _: None)
 
     assert rc == 0
-    assert len(again.calls) == 2
+    assert len(again.calls) == 3  # signup, register, lock
     assert second != first
     backups = _backups(tmp_path)
     assert len(backups) == 2  # two --force runs don't overwrite each other

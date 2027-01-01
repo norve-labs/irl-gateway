@@ -5,6 +5,8 @@
 3. Save the credentials to ~/.irl-gateway/agent.json and print the MCP
    config to paste into Claude Code, Claude Desktop or any MCP client. The
    server reads agent.json itself, so the printed config carries no token.
+4. Lock the token (POST /irl/token/lock-agents), so the agent that uses it
+   can't register another agent with a looser mandate.
 
 Running it again reuses a valid agent.json instead of signing up twice;
 `--force` creates a new agent (the old file is kept as agent.json.<timestamp>.bak).
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import secrets
@@ -53,20 +56,31 @@ def post_json(url: str, body: dict[str, Any], token: str | None) -> tuple[int, d
     headers = {"Content-Type": "application/json", "User-Agent": "irl-gateway-init"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(
-        url, data=json.dumps(body).encode(), headers=headers, method="POST"
-    )
     try:
+        request = urllib.request.Request(
+            url, data=json.dumps(body).encode(), headers=headers, method="POST"
+        )
         with urllib.request.urlopen(request, timeout=20) as resp:
-            return resp.status, json.loads(resp.read() or b"{}")
+            status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as exc:
+        # The status is the answer; an unreadable error body only loses detail.
         try:
             payload = json.loads(exc.read() or b"{}")
-        except ValueError:
+        except (ValueError, OSError, http.client.HTTPException):
             payload = {}
-        return exc.code, payload
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise InitError(f"could not reach {url}: {exc}") from exc
+        return exc.code, payload if isinstance(payload, dict) else {}
+    except (OSError, http.client.HTTPException) as exc:  # URLError is an OSError
+        raise InitError(f"could not reach {url}: {exc or type(exc).__name__}") from exc
+    except ValueError:
+        # http.client quotes the whole Authorization header in this error: drop it.
+        raise InitError("invalid server URL or token; check agent.json") from None
+    try:
+        payload = json.loads(raw or b"{}")
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        raise InitError(f"{url} did not answer with a JSON object: is it an IRL server?")
+    return status, payload
 
 
 def _default_home() -> Path:
@@ -127,6 +141,7 @@ def run_init(
         env = _existing_env(saved)
         out(f"Found {saved}: agent {env['IRL_AGENT_ID']} on {env['IRL_BASE_URL']}.")
         out("  Not signing up again. To create a new agent instead, re-run with --force.")
+        _lock_token(env, post, out)  # safe to repeat; covers a first run that couldn't
         _print_client_config(home, out)
         return 0
 
@@ -142,6 +157,7 @@ def run_init(
         f"  Mandate: {', '.join(assets)} on paper-{args.exchange}, "
         f"at most {args.max_notional:g} per order."
     )
+    _lock_token(env, post, out)
     _print_client_config(home, out)
     return 0
 
@@ -209,6 +225,29 @@ def _signup_and_register(
         "PAPER_BALANCES": "USDT=1000",
     }
     return env, body.get("tier")
+
+
+def _lock_token(env: dict[str, str], post: PostJson, out: Callable[[str], None]) -> None:
+    """Stop the token from registering more agents, or say clearly that it still can.
+
+    Runs after agent.json is saved: a failure here must not lose the token.
+    """
+    url = f"{env['IRL_BASE_URL']}/irl/token/lock-agents"
+    try:
+        status, body = post(url, {}, env["IRL_API_TOKEN"])
+    except InitError as exc:
+        problem = str(exc)
+    else:
+        if status == 200 and body.get("agents_locked") is True:
+            out("  Token locked: it can't register another agent with a looser mandate.")
+            return
+        if status == 404:
+            problem = "this server doesn't support locking yet"
+        else:
+            problem = f"HTTP {status}: {body.get('message') or body.get('error') or 'no detail'}"
+    out(f"Warning: could not confirm that the token is locked ({problem}).")
+    out("  Whoever holds it may still register an agent with a looser mandate.")
+    out("  Run `irl-gateway init` again to retry: it won't sign up twice.")
 
 
 def _save(path: Path, text: str) -> Path | None:
